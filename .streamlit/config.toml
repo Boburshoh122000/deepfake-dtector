@@ -1,0 +1,5 @@
+[server]
+# Bound uploads. Streamlit's default is 200 MB, which on a shared host is a
+# free disk-fill for any anonymous visitor. Keep in step with
+# media_fetch.MAX_DOWNLOAD_BYTES so both input paths have the same ceiling.
+maxUploadSize = 25

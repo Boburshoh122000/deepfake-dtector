@@ -1,195 +1,307 @@
-import streamlit as st
-import os
-import tempfile
-import urllib.request
-from urllib.parse import urlparse
-from realitydefender import RealityDefender
-import nest_asyncio
+"""Streamlit front end for Reality Defender deepfake detection."""
 
-# Fix: Allow nested event loops for Streamlit + RealityDefender
+import concurrent.futures
+import hashlib
+import logging
+import os
+import threading
+import time
+from collections import deque
+
+import nest_asyncio
+import streamlit as st
+from realitydefender import RealityDefender
+
+import media_fetch
+
+# The SDK is driven from a worker thread (see run_scan). nest_asyncio is
+# retained because this app's history shows event-loop conflicts between
+# Streamlit and the SDK; it is cheap and removing it is not worth the risk.
 nest_asyncio.apply()
 
-# Retrieve API Key from environment or hardcoded (for demo purposes)
-# Ideally, users should input this in the UI or set it securely.
-DEFAULT_API_KEY = os.getenv("REALITY_DEFENDER_API_KEY", "rd_695514645a00b6d0_5db2bc1347c11b81fb4b21006ee0574e")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logger = logging.getLogger("deepfake_dtector")
 
-# UI Header
+SCAN_TIMEOUT_SECONDS = 180
+
+# Scans charged to the operator's own key are rate limited, since the app is
+# public and every scan costs them money. A visitor using their own key pays
+# their own bill and is not subject to these.
+SHARED_KEY_SCANS_PER_HOUR = int(os.getenv("SHARED_KEY_SCANS_PER_HOUR", "60"))
+SHARED_KEY_SCANS_PER_SESSION_PER_HOUR = int(
+    os.getenv("SHARED_KEY_SCANS_PER_SESSION_PER_HOUR", "5")
+)
+
+# Statuses the SDK reports for manipulated media. It rewrites "FAKE" to
+# "MANIPULATED" before returning (realitydefender/detection/results.py), so
+# matching on "FAKE" alone never fires; the others are listed for safety.
+MANIPULATED_STATUSES = {"MANIPULATED", "SYNTHETIC", "FAKE"}
+AUTHENTIC_STATUSES = {"AUTHENTIC", "REAL"}
+
+
+def server_api_key():
+    """The operator's key, from Streamlit secrets or the environment.
+
+    Never rendered into the page: see the note in the sidebar below.
+    """
+    try:
+        value = st.secrets.get("REALITY_DEFENDER_API_KEY")
+    except Exception:
+        # No secrets.toml at all (local runs) -- fall back to the environment.
+        value = None
+    return value or os.getenv("REALITY_DEFENDER_API_KEY") or ""
+
+
+@st.cache_resource
+def shared_key_usage():
+    """Process-wide record of scans charged to the operator's key.
+
+    Deliberately holds no credentials -- only timestamps -- so unlike a cached
+    API client it is safe to share across every session in the process.
+    """
+    return {"lock": threading.Lock(), "events": deque()}
+
+
+def claim_shared_key_slot(session_events):
+    """Consume one shared-key scan allowance, or return a reason it was denied."""
+    now = time.time()
+    cutoff = now - 3600
+
+    while session_events and session_events[0] < cutoff:
+        session_events.popleft()
+    if len(session_events) >= SHARED_KEY_SCANS_PER_SESSION_PER_HOUR:
+        return "You have reached this session's hourly limit for the shared key."
+
+    usage = shared_key_usage()
+    with usage["lock"]:
+        events = usage["events"]
+        while events and events[0] < cutoff:
+            events.popleft()
+        if len(events) >= SHARED_KEY_SCANS_PER_HOUR:
+            return "The shared key has reached its hourly limit. Try again later."
+        events.append(now)
+
+    session_events.append(now)
+    return None
+
+
+def run_scan(file_path, api_key):
+    """Scan *file_path*, returning the SDK result or raising.
+
+    The SDK runs in its own thread so its event loop cannot collide with the
+    one Streamlit runs the script on.
+    """
+
+    def _scan():
+        client = RealityDefender(api_key=api_key)
+        return client.detect_file(file_path)
+
+    # Not a `with` block: ThreadPoolExecutor.__exit__ joins the worker, so on
+    # timeout it would block until the SDK returned anyway. Shutting down
+    # without waiting lets the request thread go back to serving the page.
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        return executor.submit(_scan).result(timeout=SCAN_TIMEOUT_SECONDS)
+    finally:
+        executor.shutdown(wait=False)
+
+
+def set_source(kind, path, token):
+    """Record the media to scan, discarding whatever it replaces."""
+    if st.session_state.get("source_path") != path:
+        media_fetch.discard(st.session_state.get("source_path"))
+    st.session_state.source_kind = kind
+    st.session_state.source_path = path
+    st.session_state.source_token = token
+    if st.session_state.get("result_token") != token:
+        st.session_state.result = None
+        st.session_state.result_token = None
+
+
+def clear_all():
+    media_fetch.discard(st.session_state.get("source_path"))
+    for key in (
+        "source_kind", "source_path", "source_token",
+        "result", "result_token", "last_url", "last_upload_token",
+    ):
+        st.session_state.pop(key, None)
+
+
+# Sessions end without notice, so sweep anything an earlier one left behind.
+media_fetch.purge_stale_temp_files()
+
+st.session_state.setdefault("shared_key_events", deque())
+
 col1, col2, col3 = st.columns([1, 2, 1])
 with col2:
     st.title("🛡️ Deepfake Detector")
     st.caption("Powered by Reality Defender")
 
-# Sidebar for configuration
 with st.sidebar:
     st.header("⚙️ Settings")
-    api_key_input = st.text_input("API Key", value=DEFAULT_API_KEY, type="password")
-    
+
+    # No value= here, deliberately. Streamlit serialises a widget's default
+    # into the message it pushes over the WebSocket, so prefilling this with
+    # the operator's key would hand that key to every visitor's browser --
+    # type="password" only masks the characters on screen. The server key is
+    # resolved below and never crosses the wire.
+    api_key_input = st.text_input(
+        "API Key",
+        type="password",
+        placeholder="Optional: use your own Reality Defender key",
+        help="Leave blank to use this deployment's shared key, subject to rate limits.",
+    )
+
     st.divider()
-    st.info("""
-    **How it works:**
-    1. Upload a file or paste a URL.
-    2. AI scans for manipulation traces.
-    3. View the authenticity score.
-    """)
+    st.info(
+        """
+        **How it works:**
+        1. Upload a file or paste a URL.
+        2. AI scans for manipulation traces.
+        3. View the authenticity score.
+        """
+    )
+    st.caption(
+        "⚠️ Uploaded media is sent to Reality Defender, a third-party service, "
+        "for analysis. Do not upload media you are not permitted to share."
+    )
 
-# Caching the client initialization to improve performance
-@st.cache_resource
-def get_client(api_key):
-    return RealityDefender(api_key=api_key)
+using_shared_key = not api_key_input
+effective_api_key = api_key_input or server_api_key()
 
-def is_url(path):
-    return path.startswith('http://') or path.startswith('https://')
-
-def download_file(url):
-    try:
-        parsed_url = urlparse(url)
-        filename = os.path.basename(parsed_url.path) or 'downloaded_file'
-        suffix = os.path.splitext(filename)[1]
-        if not suffix:
-            suffix = ".jpg" # Default fallback
-            
-        # Create a temporary file
-        temp_fd, temp_path = tempfile.mkstemp(suffix=suffix)
-        os.close(temp_fd)
-        
-        req = urllib.request.Request(
-            url, 
-            data=None, 
-            headers={'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/93.0.4577.63 Safari/537.36'}
-        )
-        with urllib.request.urlopen(req) as response, open(temp_path, 'wb') as out_file:
-            # Chunked writing for memory efficiency
-            while True:
-                chunk = response.read(8192)
-                if not chunk:
-                    break
-                out_file.write(chunk)
-        return temp_path
-    except Exception as e:
-        st.error(f"Failed to download URL: {e}")
-        return None
-
-import concurrent.futures
-
-def scan_file(file_path, key):
-    try:
-        # Run in a separate thread to avoid asyncio loop conflicts with Streamlit
-        def _run_scan():
-            c = get_client(key)
-            return c.detect_file(file_path)
-            
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(_run_scan)
-            result = future.result()
-        return result
-    except Exception as e:
-        st.error(f"Error during scan: {e}")
-        return None
-
-# Initialize session state for results if not present
-if 'scan_result' not in st.session_state:
-    st.session_state.scan_result = None
-if 'scanned_file_name' not in st.session_state:
-    st.session_state.scanned_file_name = None
-
-# Main Content
 st.markdown("### 1. Choose Input Source")
 tab1, tab2 = st.tabs(["📂 **File Upload**", "🔗 **URL Input**"])
 
-file_to_scan = None
-temp_file_path = None # Track local temp files for immediate logic
-
 with tab1:
-    uploaded_file = st.file_uploader("Drop an image or video here", type=['png', 'jpg', 'jpeg', 'mp4', 'mov', 'avi'])
+    uploaded_file = st.file_uploader(
+        "Drop an image or video here", type=["png", "jpg", "jpeg", "mp4", "mov", "avi"]
+    )
     if uploaded_file is not None:
-        # Save uploaded file to a temp location with chunked writing
-        if 'uploaded_temp_path' not in st.session_state or st.session_state.get('last_uploaded_name') != uploaded_file.name:
-             with tempfile.NamedTemporaryFile(delete=False, suffix=f"_{uploaded_file.name}") as tmp:
-                chunk_size = 4096
-                while True:
-                    chunk = uploaded_file.read(chunk_size)
-                    if not chunk:
-                        break
-                    tmp.write(chunk)
-                st.session_state.uploaded_temp_path = tmp.name
-                st.session_state.last_uploaded_name = uploaded_file.name
-        
-        file_to_scan = st.session_state.uploaded_temp_path
+        payload = uploaded_file.getvalue()
+        # Identify uploads by content, not by name: two different files called
+        # "test.jpg" must not be treated as the same upload.
+        token = f"upload:{hashlib.sha256(payload).hexdigest()}"
+        # Both tabs re-run on every interaction, so claim the source only when
+        # this is a genuinely new upload. Otherwise a file still held by the
+        # uploader would clobber a URL fetched afterwards, and rewrite its own
+        # temp file on every rerun.
+        if st.session_state.get("last_upload_token") != token:
+            suffix = os.path.splitext(uploaded_file.name)[1].lower()
+            path = media_fetch.new_temp_path(suffix)
+            with open(path, "wb") as handle:
+                handle.write(payload)
+            set_source("upload", path, token)
+            st.session_state.last_upload_token = token
+
         st.success(f"Loaded: `{uploaded_file.name}`")
         with st.expander("Preview"):
-            st.image(uploaded_file, use_column_width=True) if uploaded_file.type.startswith('image') else st.video(uploaded_file)
+            if uploaded_file.type and uploaded_file.type.startswith("image"):
+                st.image(uploaded_file, use_container_width=True)
+            else:
+                st.video(uploaded_file)
 
 with tab2:
     url_input = st.text_input("Paste Image or Video URL")
-    if url_input:
-        if st.button("Fetch URL", type="secondary"):
-            with st.status("Downloading media...", expanded=True) as status:
-                downloaded = download_file(url_input)
-                if downloaded:
-                    st.session_state.url_temp_path = downloaded
-                    st.session_state.last_url = url_input
-                    status.update(label="Download complete!", state="complete", expanded=False)
-                else:
-                    status.update(label="Download failed", state="error")
-        
-        if st.session_state.get('last_url') == url_input and 'url_temp_path' in st.session_state:
-             file_to_scan = st.session_state.url_temp_path
-             st.success("Ready to scan URL media")
+    if url_input and st.button("Fetch URL", type="secondary"):
+        with st.status("Downloading media...", expanded=True) as status:
+            try:
+                path = media_fetch.fetch_to_temp(url_input)
+            except media_fetch.UnsafeURLError as exc:
+                # Safe to show: this text is about the URL the visitor typed.
+                status.update(label=f"Download rejected: {exc}", state="error")
+            except Exception:
+                logger.exception("URL fetch failed")
+                status.update(label="Download failed.", state="error")
+            else:
+                set_source("url", path, f"url:{url_input}")
+                st.session_state.last_url = url_input
+                status.update(label="Download complete!", state="complete", expanded=False)
+
+    if st.session_state.get("source_kind") == "url":
+        st.success(f"Ready to scan: `{st.session_state.get('last_url', '')}`")
 
 st.markdown("---")
 
-# Action Section
-if file_to_scan:
+source_path = st.session_state.get("source_path")
+if source_path:
     st.markdown("### 2. Analyze")
+    if st.session_state.get("source_kind") == "url":
+        st.caption(f"Scanning the fetched URL: `{st.session_state.get('last_url', '')}`")
+    else:
+        st.caption("Scanning the uploaded file.")
+    if using_shared_key:
+        st.caption(
+            f"Using this deployment's shared key "
+            f"({SHARED_KEY_SCANS_PER_SESSION_PER_HOUR} scans/hour per session). "
+            "Enter your own key in the sidebar to lift this limit."
+        )
+
     if st.button("🚀 Start Detection", type="primary", use_container_width=True):
-        if not api_key_input:
-            st.error("⚠️ Please enter an API Key in the sidebar.")
+        denial = None
+        if not effective_api_key:
+            denial = "No API key is configured. Enter one in the sidebar to scan."
+        elif using_shared_key:
+            denial = claim_shared_key_slot(st.session_state.shared_key_events)
+
+        if denial:
+            st.error(f"⚠️ {denial}")
         else:
             with st.status("Analyzing media...", expanded=True) as status:
-                st.write("Initializing AI client...")
-                client = get_client(api_key_input) # fast due to cache
                 st.write("Uploading and scanning...")
-                result = scan_file(file_to_scan, api_key_input)
-                
-                if result:
-                    st.session_state.scan_result = result
-                    st.session_state.scanned_file_name = os.path.basename(file_to_scan)
-                    status.update(label="Analysis complete!", state="complete", expanded=False)
+                try:
+                    result = run_scan(source_path, effective_api_key)
+                except concurrent.futures.TimeoutError:
+                    logger.warning("scan timed out after %ss", SCAN_TIMEOUT_SECONDS)
+                    status.update(label="Analysis timed out. Try again.", state="error")
+                except Exception:
+                    # Detail goes to the logs; visitors get no internal detail.
+                    logger.exception("scan failed")
+                    status.update(label="Analysis failed.", state="error")
                 else:
-                    status.update(label="Analysis failed", state="error")
+                    st.session_state.result = result
+                    st.session_state.result_token = st.session_state.get("source_token")
+                    logger.info(
+                        "scan complete source=%s shared_key=%s status=%s",
+                        st.session_state.get("source_kind"),
+                        using_shared_key,
+                        result.get("status"),
+                    )
+                    status.update(label="Analysis complete!", state="complete", expanded=False)
 
-# Results Display
-if st.session_state.scan_result:
-    result = st.session_state.scan_result
-    status_text = result.get('status', 'UNKNOWN')
-    score = result.get('score', 0.0)
-    
+# Only ever show a result that belongs to the media currently selected.
+if st.session_state.get("result") and st.session_state.get("result_token") == st.session_state.get("source_token"):
+    result = st.session_state.result
+    status_text = result.get("status") or "UNKNOWN"
+
     st.markdown("### 3. Results")
-    
-    # Hero Result Card
-    result_container = st.container()
-    
-    if status_text == "AUTHENTIC":
-        result_container.success(f"## ✅ {status_text}")
-        color = "green"
-    elif status_text == "FAKE":
-        result_container.error(f"## 🚨 {status_text}")
-        color = "red"
+    container = st.container()
+    if status_text in AUTHENTIC_STATUSES:
+        container.success(f"## ✅ {status_text}")
+    elif status_text in MANIPULATED_STATUSES:
+        container.error(f"## 🚨 {status_text}")
     else:
-        result_container.warning(f"## ⚠️ {status_text}")
-        color = "orange"
+        container.warning(f"## ⚠️ {status_text}")
+
+    # score is Optional[float], already normalised to 0.0-1.0 by the SDK, and
+    # None while a result is still processing.
+    raw_score = result.get("score")
+    score = None
+    if isinstance(raw_score, (int, float)):
+        score = min(max(float(raw_score), 0.0), 1.0)
 
     col_a, col_b = st.columns(2)
     with col_a:
-        st.metric(label="Manipulation Score", value=f"{score:.2%}", delta=None)
+        st.metric("Manipulation Score", f"{score:.2%}" if score is not None else "—")
         st.caption("0% = Real, 100% = Fake")
     with col_b:
-        st.progress(score)
-    
+        if score is not None:
+            st.progress(score)
+        else:
+            st.caption("No score reported yet.")
+
     with st.expander("🔍 View Detailed Analysis"):
         st.json(result)
-    
+
     if st.button("Start Over", type="secondary"):
-        st.session_state.scan_result = None
-        st.session_state.scanned_file_name = None
+        clear_all()
         st.rerun()
