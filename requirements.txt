@@ -1,4 +1,6 @@
-streamlit
-realitydefender==0.1.6
+# Pinned so a container rebuild cannot change behaviour underneath the app.
+# streamlit was previously unpinned, which is how st.image(use_column_width=)
+# became a latent crash: the argument was removed upstream.
+streamlit==1.62.0
+realitydefender==0.1.13
 nest_asyncio==1.6.0
-requests
