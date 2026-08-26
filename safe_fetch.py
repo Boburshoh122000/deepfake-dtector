@@ -63,14 +63,22 @@ def _assert_public_host(host):
 
     try:
         infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-    except socket.gaierror:
+    except Exception:
+        # Not just gaierror: an over-long or malformed hostname raises
+        # UnicodeError from the idna codec. Anything that escapes here would
+        # reach the UI as a traceback, so everything is funnelled into
+        # FetchError.
         raise FetchError("Could not resolve the host in that URL.")
 
     if not infos:
         raise FetchError("Could not resolve the host in that URL.")
 
     for info in infos:
-        address = ipaddress.ip_address(info[4][0])
+        try:
+            address = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            # Fail closed: an address we cannot parse is one we cannot clear.
+            raise FetchError("Could not resolve the host in that URL.")
         if (
             address.is_private
             or address.is_loopback
@@ -86,7 +94,7 @@ def validate_url(url):
     """Raise `FetchError` unless `url` is an http(s) URL on a public host."""
     try:
         parsed = urlparse(url)
-    except ValueError:
+    except Exception:
         raise FetchError("That is not a valid URL.")
 
     if parsed.scheme not in ALLOWED_SCHEMES:

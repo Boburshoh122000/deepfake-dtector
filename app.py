@@ -274,6 +274,12 @@ else:
                 fetch_error = str(exc)
                 logger.info("url fetch rejected: %s", exc)
                 status.update(label="Download failed", state="error", expanded=False)
+            except Exception:
+                # safe_fetch funnels everything into FetchError; this is the
+                # backstop so an unforeseen escape cannot render a traceback.
+                fetch_error = "Could not fetch that URL."
+                logger.exception("url fetch failed unexpectedly")
+                status.update(label="Download failed", state="error", expanded=False)
             else:
                 _store_temp("url_temp_path", path)
                 st.session_state.url_source = url_input

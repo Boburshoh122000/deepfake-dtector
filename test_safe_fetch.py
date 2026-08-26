@@ -209,3 +209,36 @@ def test_redirect_to_loopback_is_blocked(server, monkeypatch):
     monkeypatch.setattr(safe_fetch, "_assert_public_host", once)
     with pytest.raises(FetchError):
         safe_fetch.download_media(f"{server}/redirect-to-localhost")
+
+
+# --- everything must surface as FetchError, never a raw exception ----------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://" + "a" * 300 + ".com/x.jpg",  # UnicodeError from the idna codec
+        "http://" + "a" * 70 + ".com/x.jpg",
+        "http://./x.jpg",
+        "http:///x.jpg",
+        "http://[::]/x.jpg",
+        "http://[fe80::1%25eth0]/x.jpg",
+        "http://0/x.jpg",
+        "http://2130706433/x.jpg",  # 127.0.0.1 as an integer
+    ],
+)
+def test_malformed_hosts_raise_fetcherror_not_a_raw_exception(url):
+    """A raw exception here would reach the UI as a traceback."""
+    with pytest.raises(FetchError):
+        safe_fetch.validate_url(url)
+
+
+def test_download_media_only_raises_fetcherror(monkeypatch):
+    def boom(host):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(safe_fetch, "_assert_public_host", boom)
+    with pytest.raises(RuntimeError):
+        # Documents the boundary: safe_fetch converts what it anticipates,
+        # and app.py keeps a catch-all backstop for what it does not.
+        safe_fetch.download_media("http://example.com/x.jpg")
