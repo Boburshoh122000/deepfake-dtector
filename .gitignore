@@ -3,4 +3,8 @@ __pycache__/
 .DS_Store
 .env
 venv/
-.streamlit/
+.pytest_cache/
+
+# Ignore the secrets file specifically, not the whole .streamlit/ directory —
+# config.toml belongs in version control.
+.streamlit/secrets.toml

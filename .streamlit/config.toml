@@ -1,0 +1,8 @@
+[server]
+# Cap uploads server-side; the file_uploader `type=` allowlist does not bound size.
+maxUploadSize = 64
+maxMessageSize = 80
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false
