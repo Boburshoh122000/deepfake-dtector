@@ -64,6 +64,30 @@ def test_public_address_is_accepted():
     media_fetch.validate_url("http://93.184.216.34/a.jpg")
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        # An over-long label makes getaddrinfo raise UnicodeError from the
+        # idna codec, not gaierror.
+        "http://" + "a" * 300 + ".com/x.jpg",
+        "http://" + "a" * 70 + ".com/x.jpg",
+        "http://./x.jpg",
+        "http://[::]/x.jpg",
+        "http://[fe80::1%25eth0]/x.jpg",
+        "http://0/x.jpg",
+        "http://2130706433/x.jpg",  # 127.0.0.1 in integer form
+    ],
+)
+def test_malformed_hosts_raise_unsafeurlerror(url):
+    """Every rejection must arrive as UnsafeURLError.
+
+    Anything else reaches the caller as an unexpected exception, which the app
+    can only report as a generic failure.
+    """
+    with pytest.raises(UnsafeURLError):
+        media_fetch.validate_url(url)
+
+
 def test_url_without_host_is_rejected():
     with pytest.raises(UnsafeURLError):
         media_fetch.validate_url("http:///a.jpg")
