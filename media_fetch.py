@@ -125,14 +125,22 @@ def _assert_public_address(host: str) -> None:
     """Reject hosts that resolve to anything but a public unicast address."""
     try:
         infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-    except socket.gaierror as exc:
+    except Exception as exc:
+        # Deliberately broader than socket.gaierror: an over-long or otherwise
+        # malformed label makes the idna codec raise UnicodeError instead, and
+        # that would escape as an unexpected exception rather than a rejection
+        # the caller can report.
         raise UnsafeURLError(f"could not resolve host: {host}") from exc
 
     if not infos:
         raise UnsafeURLError(f"could not resolve host: {host}")
 
     for info in infos:
-        address = ipaddress.ip_address(info[4][0])
+        try:
+            address = ipaddress.ip_address(info[4][0])
+        except ValueError as exc:
+            # Fail closed: an address we cannot parse is one we cannot clear.
+            raise UnsafeURLError(f"could not resolve host: {host}") from exc
         if (
             address.is_private
             or address.is_loopback
@@ -154,7 +162,10 @@ def validate_url(url: str) -> None:
     the address validated here; the size, time and content-type limits below
     are what bound the damage in the meantime.
     """
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+    except ValueError as exc:
+        raise UnsafeURLError("not a valid URL") from exc
     if parsed.scheme not in ALLOWED_SCHEMES:
         raise UnsafeURLError(
             f"unsupported URL scheme {parsed.scheme!r}; only http and https are allowed"
